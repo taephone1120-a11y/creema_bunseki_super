@@ -1054,60 +1054,96 @@ def scrape_creema_fast(start_url, max_num):
                     if match_count:
                         detected_market_total = int(match_count.group(1).replace(",", ""))
             
-            items = soup.select("article.c-item-article")
+            
+            # 商品リンクを直接取得する（CreemaのHTML変更に対応）
+            items = soup.select('a[href*="/item/"][href*="/detail"]')
+
+            # /detail がない場合も商品IDを含むリンクを探す
+            if not items:
+                items = [
+                    a for a in soup.select('a[href*="/item/"]')
+                    if re.search(r"/item/\d+", a.get("href", ""))
+                ]
 
             if not items:
-                diag_log("一覧ページ", "商品ブロック article.c-item-article が0件。URL違い・HTML変更・アクセス制限の可能性", current_url, "ERROR")
+                diag_log(
+                    "一覧ページ",
+                    "商品リンクが0件。HTML変更またはアクセス制限の可能性",
+                    current_url,
+                    "ERROR"
+                )
                 break
 
             before_count = len(all_item_elements_data)
             duplicate_count = 0
-                
-            for item in items:
+
+            for title_tag in items:
                 if len(all_item_elements_data) >= max_num:
                     break
 
-                title_tag = item.select_one('a[href*="/item/"][href*="/detail"]')
-
-                if not title_tag:
-                    continue
-                    
-                title = title_tag.text.strip()
+                title = title_tag.get_text(" ", strip=True)
                 href = title_tag.get("href", "")
 
                 if not href:
                     continue
 
-                if href.startswith("http"):
-                    raw_link = href
-                else:
-                    raw_link = "https://www.creema.jp" + href
+                # 商品IDから正規の商品URLを作成
+                match = re.search(r"/item/(\d+)", href)
+                if not match:
+                    continue
 
-                # vkey / screen / profile などのパラメータ違いを同じ商品として扱う
-                link = normalize_creema_item_url(raw_link)
+                item_id = match.group(1)
+                link = f"https://www.creema.jp/item/{item_id}/detail"
 
-                # URL全文ではなく、正規化した商品URLで重複を防ぐ
                 if link in seen_urls:
                     duplicate_count += 1
                     diag_count("一覧ページ_正規化URL重複スキップ")
                     continue
 
                 seen_urls.add(link)
-                
-                desc_tag = item.select_one(".c-item-article__desc")
+
+                # 作家名・価格は従来のHTML構造が残っていれば取得
                 creator, price = "取得失敗", 0
 
-                if desc_tag and "/" in desc_tag.text:
-                    parts = desc_tag.text.split("/")
-                    price = int(re.sub(r"\D", "", parts[0])) if parts[0] else 0
-                    creator = parts[1].strip()
-                
+                card = title_tag
+                for _ in range(6):
+                    if card is None:
+                        break
+
+                    desc_tag = card.select_one(".c-item-article__desc")
+
+                    if desc_tag:
+                        desc_text = desc_tag.get_text(" ", strip=True)
+
+                        if "/" in desc_text:
+                            parts = desc_text.split("/")
+                            price = int(re.sub(r"\D", "", parts[0])) if parts[0] else 0
+                            creator = parts[1].strip()
+                        break
+
+                    card = card.parent
+
                 all_item_elements_data.append({
                     "link": link,
                     "creator": creator,
                     "title": title,
                     "price": price
                 })
+
+            added_count = len(all_item_elements_data) - before_count
+
+            diag_count("一覧ページ_商品リンク追加", added_count)
+
+            if duplicate_count:
+                diag_count("一覧ページ_重複URLスキップ", duplicate_count)
+
+            diag_log(
+                "一覧ページ",
+                f"{page_count}ページ目: 商品リンク候補 {len(items)}件 / 追加 {added_count}件 / 累計 {len(all_item_elements_data)}件",
+                current_url,
+                "INFO"
+            )
+
             
             added_count = len(all_item_elements_data) - before_count
             diag_count("一覧ページ_商品リンク追加", added_count)
