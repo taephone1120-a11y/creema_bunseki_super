@@ -428,6 +428,108 @@ def looks_like_blocked_or_unexpected_page(soup):
     return any(word in text for word in suspicious_words)
 
 # =============================================
+#   一覧ページから商品リンクを取り出す
+# =============================================
+ITEM_HREF_RE = re.compile(r"^(?:https?://(?:www\.)?creema\.jp)?/item/(\d+)(?:/detail)?/?(?:[?#].*)?$")
+
+def get_item_id(href):
+    """href="/item/21254459/detail" から 21254459 を取り出す。商品リンク以外は空文字。"""
+    m = ITEM_HREF_RE.match((href or "").strip())
+    return m.group(1) if m else ""
+
+def find_item_card(anchor, item_id):
+    """リンクの親をたどり、「その商品だけ」を含む一番大きい枠（商品カード）を返す。"""
+    card = anchor
+    for parent in list(anchor.parents)[:6]:
+        if parent.name in ("body", "html", "[document]"):
+            break
+        ids = {get_item_id(a.get("href")) for a in parent.select('a[href*="/item/"]')}
+        ids.discard("")
+        if ids != {item_id}:
+            break
+        card = parent
+    return card
+
+def parse_card_price_creator(card):
+    """商品カードから価格と作家名を取得。取れない場合は 0 / 取得失敗。"""
+    price, creator = 0, "取得失敗"
+
+    desc_tag = card.select_one(".c-item-article__desc")
+    if desc_tag and "/" in desc_tag.get_text():
+        parts = desc_tag.get_text().split("/", 1)
+        digits = re.sub(r"\D", "", parts[0])
+        price = int(digits) if digits else 0
+        creator = parts[1].strip() or creator
+
+    if price == 0:
+        m = re.search(r"[¥￥]\s*([\d,]+)|([\d,]+)\s*円", card.get_text(" ", strip=True))
+        if m:
+            digits = re.sub(r"\D", "", m.group(1) or m.group(2))
+            price = int(digits) if digits else 0
+
+    if creator == "取得失敗":
+        for a in card.select('a[href*="/creator/"], a[href*="/c/"]'):
+            if a.get_text(strip=True):
+                creator = a.get_text(strip=True)
+                break
+
+    return price, creator
+
+def extract_listing_items(soup):
+    """a href="/item/数字/detail" を読み取り、商品の一覧を作る。クラス名の変更に影響されにくい。"""
+    # 検索結果の商品リンクを優先（おすすめ枠などの混入を防ぐ）。無ければ全リンクから探す。
+    anchors = [a for a in soup.select("a.js-event-item-detail[href]") if get_item_id(a.get("href"))]
+    if not anchors:
+        anchors = [a for a in soup.select("a[href]") if get_item_id(a.get("href"))]
+
+    found = {}  # 商品ID -> データ（画像リンクと商品名リンクの重複をまとめる）
+    for a in anchors:
+        item_id = get_item_id(a.get("href"))
+        img = a.find("img")
+        title = a.get_text(" ", strip=True) or (img.get("alt", "").strip() if img else "")
+
+        if item_id not in found:
+            price, creator = parse_card_price_creator(find_item_card(a, item_id))
+            found[item_id] = {
+                "link": f"https://www.creema.jp/item/{item_id}/detail",
+                "creator": creator,
+                "title": title,
+                "price": price,
+            }
+        elif a.get_text(strip=True):
+            # 文字のあるリンク（商品名）を優先する
+            found[item_id]["title"] = a.get_text(" ", strip=True)
+
+    return list(found.values())
+
+def fill_missing_from_detail(soup, title, creator, price):
+    """一覧で取れなかった商品名・作家名・価格を、商品詳細ページから補う。"""
+    if not title:
+        tag = soup.select_one('meta[property="og:title"]')
+        h1 = soup.find("h1")
+        if h1:
+            title = h1.get_text(" ", strip=True)
+        elif tag:
+            title = tag.get("content", "").strip()
+
+    if creator == "取得失敗":
+        for a in soup.select('a[href*="/creator/"][href*="/item/onsale"]'):
+            if a.get_text(strip=True):
+                creator = a.get_text(" ", strip=True)
+                break
+
+    if not price:
+        meta = soup.select_one('meta[property="product:price:amount"], meta[itemprop="price"]')
+        raw = meta.get("content", "") if meta else ""
+        if not raw:
+            m = re.search(r'"price"\s*:\s*"?(\d+)', str(soup))
+            raw = m.group(1) if m else ""
+        digits = re.sub(r"\D", "", raw.split(".")[0])
+        price = int(digits) if digits else 0
+
+    return title, creator, price
+
+# =============================================
 #   1件詳細解析用パーツ
 # =============================================
 def _internal_fetch_item(item_data, headers, one_month_ago):
@@ -456,6 +558,13 @@ def _internal_fetch_item(item_data, headers, one_month_ago):
             return None
 
         soup = BeautifulSoup(res.content, "html.parser")
+
+        # 一覧で取れなかった項目を詳細ページから補う
+        title, creator, price = fill_missing_from_detail(soup, title, creator, price)
+        if not title:
+            # 商品名が空だと、全レビューが「一致」扱いになるため除外する
+            diag_log("詳細ページ", "商品名が取得できないためスキップ", link, "ERROR")
+            return None
 
         # =========================
         # 作品紹介文取得
@@ -1047,30 +1156,6 @@ def scrape_creema_fast(start_url, max_num):
 
             soup = BeautifulSoup(response.content, "html.parser")
             
-            # Creemaから実際に取得できたHTMLの診断
-            page_title = soup.title.get_text(" ", strip=True) if soup.title else "タイトルなし"
-
-            item_links = soup.select('a[href*="/item/"]')
-
-            st.warning("【Creema取得状況の診断】")
-            st.write("HTTPステータス:", response.status_code)
-            st.write("最終アクセスURL:", response.url)
-            st.write("Content-Type:", response.headers.get("Content-Type", "不明"))
-            st.write("ページタイトル:", page_title)
-            st.write("商品リンク数:", len(item_links))
-
-            if item_links:
-                st.write("商品リンクのサンプル:")
-                for a in item_links[:5]:
-                    st.write({
-                        "href": a.get("href", ""),
-                        "text": a.get_text(" ", strip=True)[:100]
-                    })
-            else:
-                st.write("商品リンクが見つかりません。")
-                st.code(soup.get_text(" ", strip=True)[:1000])
-
-            
             if page_count == 1:
                 search_count_element = soup.find(string=re.compile(r"検索結果\s*[\d,]+件"))
                 if search_count_element:
@@ -1078,96 +1163,26 @@ def scrape_creema_fast(start_url, max_num):
                     if match_count:
                         detected_market_total = int(match_count.group(1).replace(",", ""))
             
-            
-            # 商品リンクを直接取得する（CreemaのHTML変更に対応）
-            items = soup.select('a[href*="/item/"][href*="/detail"]')
-
-            # /detail がない場合も商品IDを含むリンクを探す
-            if not items:
-                items = [
-                    a for a in soup.select('a[href*="/item/"]')
-                    if re.search(r"/item/\d+", a.get("href", ""))
-                ]
+            items = extract_listing_items(soup)
 
             if not items:
-                diag_log(
-                    "一覧ページ",
-                    "商品リンクが0件。HTML変更またはアクセス制限の可能性",
-                    current_url,
-                    "ERROR"
-                )
+                diag_log("一覧ページ", "商品リンク /item/数字/detail が0件。URL違い・HTML変更・アクセス制限の可能性", current_url, "ERROR")
                 break
 
             before_count = len(all_item_elements_data)
             duplicate_count = 0
 
-            for title_tag in items:
+            for item_data in items:
                 if len(all_item_elements_data) >= max_num:
                     break
 
-                title = title_tag.get_text(" ", strip=True)
-                href = title_tag.get("href", "")
-
-                if not href:
-                    continue
-
-                # 商品IDから正規の商品URLを作成
-                match = re.search(r"/item/(\d+)", href)
-                if not match:
-                    continue
-
-                item_id = match.group(1)
-                link = f"https://www.creema.jp/item/{item_id}/detail"
-
-                if link in seen_urls:
+                if item_data["link"] in seen_urls:
                     duplicate_count += 1
                     diag_count("一覧ページ_正規化URL重複スキップ")
                     continue
 
-                seen_urls.add(link)
-
-                # 作家名・価格は従来のHTML構造が残っていれば取得
-                creator, price = "取得失敗", 0
-
-                card = title_tag
-                for _ in range(6):
-                    if card is None:
-                        break
-
-                    desc_tag = card.select_one(".c-item-article__desc")
-
-                    if desc_tag:
-                        desc_text = desc_tag.get_text(" ", strip=True)
-
-                        if "/" in desc_text:
-                            parts = desc_text.split("/")
-                            price = int(re.sub(r"\D", "", parts[0])) if parts[0] else 0
-                            creator = parts[1].strip()
-                        break
-
-                    card = card.parent
-
-                all_item_elements_data.append({
-                    "link": link,
-                    "creator": creator,
-                    "title": title,
-                    "price": price
-                })
-
-            added_count = len(all_item_elements_data) - before_count
-
-            diag_count("一覧ページ_商品リンク追加", added_count)
-
-            if duplicate_count:
-                diag_count("一覧ページ_重複URLスキップ", duplicate_count)
-
-            diag_log(
-                "一覧ページ",
-                f"{page_count}ページ目: 商品リンク候補 {len(items)}件 / 追加 {added_count}件 / 累計 {len(all_item_elements_data)}件",
-                current_url,
-                "INFO"
-            )
-
+                seen_urls.add(item_data["link"])
+                all_item_elements_data.append(item_data)
             
             added_count = len(all_item_elements_data) - before_count
             diag_count("一覧ページ_商品リンク追加", added_count)
