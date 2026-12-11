@@ -1067,7 +1067,7 @@ def scrape_creema_fast(start_url, max_num):
                 if len(all_item_elements_data) >= max_num:
                     break
 
-                title_tag = item.select_one('.c-item-article__name a[href*="/item/"]')
+                title_tag = item.select_one('a[href*="/item/"][href*="/detail"]')
 
                 if not title_tag:
                     continue
