@@ -1138,6 +1138,21 @@ def scrape_creema_fast(start_url, max_num):
     page_count = 1
     detected_market_total = 0 
     page_status = st.empty()
+    debug_info = None  # 0件になった時の原因調査用
+
+    def make_debug(reason, url, response=None):
+        info = {"reason": reason, "url": url, "status": None, "bytes": 0, "title": "", "item_links": 0, "html": b""}
+        if response is not None:
+            text = response.content.decode("utf-8", errors="replace")
+            m = re.search(r"<title[^>]*>(.*?)</title>", text, re.S | re.I)
+            info.update(
+                status=response.status_code,
+                bytes=len(response.content),
+                title=m.group(1).strip() if m else "",
+                item_links=len(re.findall(r"item(?:\\?/)\d+", text)),
+                html=response.content,
+            )
+        return info
     
     while current_url and len(all_item_elements_data) < max_num:
         page_status.info(
@@ -1152,6 +1167,7 @@ def scrape_creema_fast(start_url, max_num):
 
             if response.status_code != 200:
                 diag_log("一覧ページ", f"status={response.status_code} のため一覧巡回を終了", current_url, "ERROR")
+                debug_info = make_debug("Creemaがアクセスを受け付けませんでした", current_url, response)
                 break
 
             soup = BeautifulSoup(response.content, "html.parser")
@@ -1167,6 +1183,7 @@ def scrape_creema_fast(start_url, max_num):
 
             if not items:
                 diag_log("一覧ページ", "商品リンク /item/数字/detail が0件。URL違い・HTML変更・アクセス制限の可能性", current_url, "ERROR")
+                debug_info = make_debug("ページは届きましたが、商品リンクが見つかりません", current_url, response)
                 break
 
             before_count = len(all_item_elements_data)
@@ -1215,6 +1232,7 @@ def scrape_creema_fast(start_url, max_num):
         except Exception as e:
             diag_log("一覧ページ", f"例外: {type(e).__name__}: {e}", current_url, "ERROR")
             print("一覧ページ取得エラー:", e)
+            debug_info = make_debug(f"通信または解析でエラー: {type(e).__name__}: {e}", current_url)
             print(traceback.format_exc())
             break
             
@@ -1223,7 +1241,7 @@ def scrape_creema_fast(start_url, max_num):
     diag_log("一覧ページ", f"商品リンク収集完了: {total_found}件", start_url, "INFO")
     if total_found == 0:
         diag_log("終了", "商品リンクが0件のため終了。検索キーワード/URL/HTML変更/アクセス制限を確認してください", start_url, "ERROR")
-        return {"items": [], "market_total": detected_market_total, "diagnostics": get_diagnostics()}
+        return {"items": [], "market_total": detected_market_total, "diagnostics": get_diagnostics(), "debug": debug_info}
         
     status_text = st.empty()
     progress_bar = st.progress(0)
@@ -1299,6 +1317,7 @@ if start_button:
     else:
         cond_text = f"キーワード: {search_keyword}" if mode == "キーワード検索" else f"直貼りURL: {target_url}"
         st.session_state.diagnostics = None
+        st.session_state.debug_info = None
 
         if not skip_line_notify:
             try:
@@ -1314,6 +1333,7 @@ if start_button:
             st.session_state.raw_data = res_dict.get("items", [])
             st.session_state.market_total = res_dict.get("market_total", 0)
             st.session_state.diagnostics = res_dict.get("diagnostics")
+            st.session_state.debug_info = res_dict.get("debug")
 
             if len(st.session_state.raw_data) > 0:
                 st.success(f"🎉 リサーチ完了！ 全 {len(st.session_state.raw_data)} 件のデータを取得しました。")
@@ -1323,6 +1343,20 @@ if start_button:
         else:
             st.error("❌ データが取得できませんでした。条件やCreema側の状態を確認してください。")
             st.session_state.diagnostics = get_diagnostics()
+
+# --- 0件だった時の原因表示 ---
+debug = st.session_state.get("debug_info")
+if debug:
+    st.warning(f"原因調査: {debug['reason']}")
+    st.code(
+        f"HTTPステータス: {debug['status']}\n"
+        f"受信サイズ: {debug['bytes']} bytes\n"
+        f"ページタイトル: {debug['title']}\n"
+        f"HTML内の商品リンク数: {debug['item_links']}\n"
+        f"URL: {debug['url']}"
+    )
+    if debug["html"]:
+        st.download_button("🩺 受信したHTMLを保存", data=debug["html"], file_name="creema_debug.html", mime="text/html")
 
 # --- 画面表示処理 ---
 if st.session_state.raw_data is not None and len(st.session_state.raw_data) > 0:
