@@ -1047,6 +1047,30 @@ def scrape_creema_fast(start_url, max_num):
 
             soup = BeautifulSoup(response.content, "html.parser")
             
+            # Creemaから実際に取得できたHTMLの診断
+            page_title = soup.title.get_text(" ", strip=True) if soup.title else "タイトルなし"
+
+            item_links = soup.select('a[href*="/item/"]')
+
+            st.warning("【Creema取得状況の診断】")
+            st.write("HTTPステータス:", response.status_code)
+            st.write("最終アクセスURL:", response.url)
+            st.write("Content-Type:", response.headers.get("Content-Type", "不明"))
+            st.write("ページタイトル:", page_title)
+            st.write("商品リンク数:", len(item_links))
+
+            if item_links:
+                st.write("商品リンクのサンプル:")
+                for a in item_links[:5]:
+                    st.write({
+                        "href": a.get("href", ""),
+                        "text": a.get_text(" ", strip=True)[:100]
+                    })
+            else:
+                st.write("商品リンクが見つかりません。")
+                st.code(soup.get_text(" ", strip=True)[:1000])
+
+            
             if page_count == 1:
                 search_count_element = soup.find(string=re.compile(r"検索結果\s*[\d,]+件"))
                 if search_count_element:
